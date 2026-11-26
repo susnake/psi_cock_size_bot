@@ -137,7 +137,7 @@ def test_md_to_tg_html():
 
 
 def test_format_sources_escapes():
-    out = m.format_sources([("A&B", 'https://e.com/?q="x"')])
+    out = m.format_sources([m.Source("A&B", 'https://e.com/?q="x"', "e.com")])
     assert "A&amp;B" in out and "&quot;x&quot;" in out
     assert m.format_sources([]) == ""
 
@@ -146,8 +146,59 @@ def test_extract_sources_dedup_and_limit():
     chunks = [{"web": {"uri": f"https://r/{i}", "title": f"site{i % 7}"}} for i in range(20)]
     src = m.extract_sources({"groundingMetadata": {"groundingChunks": chunks}})
     assert len(src) == m.MAX_SOURCES
-    assert len({t for t, _ in src}) == len(src)
+    assert len({s.title for s in src}) == len(src)
     assert m.extract_sources({}) == []
+
+
+REDIRECT = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AbC"
+
+
+@pytest.mark.parametrize("web, domain", [
+    ({"uri": REDIRECT, "title": "tass.ru"}, "tass.ru"),
+    ({"uri": REDIRECT, "title": "www.Minfin.gov.ru"}, "minfin.gov.ru"),
+    ({"uri": REDIRECT, "title": "Министерство финансов", "domain": "minfin.gov.ru"}, "minfin.gov.ru"),
+    ({"uri": REDIRECT, "title": "Министерство финансов"}, ""),
+    ({"uri": "https://www.kremlin.ru/events/1", "title": "Кремль"}, "kremlin.ru"),
+])
+def test_source_domain(web, domain):
+    assert m.source_domain(web) == domain
+
+
+@pytest.mark.parametrize("domain, official", [
+    ("kremlin.ru", True), ("minfin.gov.ru", True), ("pravo.gov.ru", True), ("gov.ru", True),
+    ("tass.ru", True), ("ria.ru", True), ("rg.ru", True), ("ksrf.ru", True),
+    ("fakegov.ru", False), ("tass.ru.evil.com", False), ("meduza.io", False),
+    ("bbc.com", False), ("", False),
+])
+def test_is_official(domain, official):
+    assert m.is_official(domain) is official
+
+
+def test_extract_sources_official_first():
+    titles = ["bbc.com", "meduza.io", "tass.ru", "wikipedia.org", "minfin.gov.ru", "dw.com", "kremlin.ru"]
+    chunks = [{"web": {"uri": f"{REDIRECT}{i}", "title": t}} for i, t in enumerate(titles)]
+    src = m.extract_sources({"groundingMetadata": {"groundingChunks": chunks}})
+    # все 3 официальных попали в лимит и идут первыми в исходном порядке, затем неофициальные
+    assert [s.title for s in src] == ["tass.ru", "minfin.gov.ru", "kremlin.ru", "bbc.com", "meduza.io"]
+
+
+def test_format_sources_official_and_other():
+    out = m.format_sources([m.Source("tass.ru", "https://t/1", "tass.ru"),
+                            m.Source("bbc.com", "https://b/1", "bbc.com")])
+    assert out.index("Официальные источники") < out.index("tass.ru") < \
+        out.index("Неофициальные источники") < out.index("bbc.com")
+    assert "не найдено" not in out
+
+
+def test_format_sources_no_official():
+    out = m.format_sources([m.Source("bbc.com", "https://b/1", "bbc.com")])
+    assert "Официальных источников не найдено" in out
+    assert "Официальные источники:" not in out and "Неофициальные источники" in out
+
+
+def test_proof_prompt_prefers_official():
+    p = m.build_proof_prompt("тест")
+    assert "site:gov.ru" in p and "официальных данных не найдено" in p
 
 
 def test_html_to_plain():
@@ -270,7 +321,7 @@ class _ProofMsg:
 
 def test_proof_success_formats_html_and_sources(monkeypatch):
     async def fake(session, text):
-        return True, "**Неправда**: 2<3", [("wiki", "https://w.org/a")]
+        return True, "**Неправда**: 2<3", [m.Source("wiki", "https://w.org/a", "w.org")]
     monkeypatch.setattr(m, "GEMINI_API_KEY", "fake")
     monkeypatch.setattr(m, "proof_with_gemini", fake)
     msg = _ProofMsg()
@@ -301,3 +352,16 @@ def test_proof_cooldown_blocks_second_call(monkeypatch):
     run(m.proof_command_handler(msg, NS(args="вторая проверка текста")))
     assert msg.replies[-1].startswith("Подождите")
     assert len(msg.answers) == 1
+
+
+def test_real_gemini_38_sources_split():
+    """Настоящие источники из ответа gemini-3.8-flash (/proof про ключевую ставку, 26.11.2026)."""
+    base = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQ"
+    chunks = [{"web": {"uri": base + s, "title": t}}
+              for s, t in (("H988", "cbr.ru"), ("EMqz", "vedomosti.ru"), ("GL9r", "domclick.ru"))]
+    src = m.extract_sources({"groundingMetadata": {"groundingChunks": chunks}})
+    assert [(s.title, s.domain) for s in src] == [
+        ("cbr.ru", "cbr.ru"), ("vedomosti.ru", "vedomosti.ru"), ("domclick.ru", "domclick.ru")]
+    out = m.format_sources(src)
+    assert out.index("Официальные источники") < out.index("cbr.ru") < \
+        out.index("Неофициальные источники") < out.index("vedomosti.ru") < out.index("domclick.ru")

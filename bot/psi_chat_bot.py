@@ -16,7 +16,8 @@ import html
 import re
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Tuple, Optional, List
+from typing import Dict, Tuple, Optional, List, NamedTuple
+from urllib.parse import urlsplit
 
 # --- aiohttp для асинхронных HTTP-запросов ---
 import aiohttp
@@ -555,10 +556,34 @@ TEXT_GEN_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models
 DEFAULT_TEXT_MODEL = os.getenv("PROOF_MODEL", "gemini-3.8-flash")
 MAX_SOURCES = 5
 
+# Официальные российские источники: органы власти, суды, законы и государственные СМИ.
+# Домен совпадает, если он равен записи или является её поддоменом (gov.ru → minfin.gov.ru).
+OFFICIAL_DOMAINS = (
+    "kremlin.ru", "government.ru", "gov.ru", "mid.ru", "mil.ru", "cbr.ru",
+    "ksrf.ru", "vsrf.ru",
+    "tass.ru", "ria.ru", "rg.ru",
+)
+# Ссылки в groundingChunks обычно ведут через редирект Google, домен в них не виден
+REDIRECT_HOSTS = ("vertexaisearch.cloud.google.com", "grounding-api-redirect")
+
+
+class Source(NamedTuple):
+    title: str
+    uri: str
+    domain: str
+
 
 def build_proof_prompt(text: str) -> str:
     return (
         "Проверь утверждение ниже, используя поиск Google.\n"
+        "Источники, по порядку приоритета:\n"
+        "1. Сначала ищи на официальных российских сайтах: органы власти (kremlin.ru, government.ru, "
+        "сайты *.gov.ru, mid.ru, mil.ru, cbr.ru), суды и законы (ksrf.ru, vsrf.ru, pravo.gov.ru), "
+        "государственные СМИ (tass.ru, ria.ru, rg.ru). Используй в запросах операторы вида "
+        "site:gov.ru, site:kremlin.ru, site:tass.ru.\n"
+        "2. Выноси вердикт прежде всего по официальным источникам.\n"
+        "3. Другие сайты используй, только если официальных данных нет, и прямо напиши, "
+        "что официальных данных не найдено и вывод сделан по неофициальным источникам.\n\n"
         "Сначала одной строкой вердикт: правда, неправда, частично правда или не удалось проверить. "
         "Затем коротко объясни почему, опираясь на найденные источники.\n"
         "Отвечай на языке утверждения. Форматирование — только простой Markdown: "
@@ -568,9 +593,33 @@ def build_proof_prompt(text: str) -> str:
     )
 
 
-def extract_sources(candidate: dict) -> List[Tuple[str, str]]:
-    """(название, URL) из groundingMetadata ответа Gemini, без дублей."""
-    sources: List[Tuple[str, str]] = []
+def _host(value: str) -> str:
+    """Домен из URL или из строки вида «tass.ru», без www. Пусто, если на домен не похоже."""
+    value = (value or "").strip().lower()
+    host = urlsplit(value if "://" in value else "//" + value).hostname or ""
+    if "." not in host or " " in value.split("/")[0]:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def source_domain(web: dict) -> str:
+    """Домен источника. URL обычно редирект Google, тогда домен берём из поля domain или title."""
+    uri_host = _host(web.get("uri", ""))
+    if uri_host and not any(r in (web.get("uri") or "") for r in REDIRECT_HOSTS):
+        return uri_host
+    return _host(web.get("domain", "")) or _host(web.get("title", ""))
+
+
+def is_official(domain: str) -> bool:
+    return any(domain == d or domain.endswith("." + d) for d in OFFICIAL_DOMAINS)
+
+
+def extract_sources(candidate: dict) -> List[Source]:
+    """
+    Источники из groundingMetadata ответа Gemini, без дублей.
+    Официальные идут первыми, всего не больше MAX_SOURCES.
+    """
+    sources: List[Source] = []
     seen = set()
     chunks = (candidate.get("groundingMetadata") or {}).get("groundingChunks") or []
     for ch in chunks:
@@ -579,17 +628,16 @@ def extract_sources(candidate: dict) -> List[Tuple[str, str]]:
         if not uri or title in seen:
             continue
         seen.add(title)
-        sources.append((title, uri))
-        if len(sources) >= MAX_SOURCES:
-            break
-    return sources
+        sources.append(Source(title, uri, source_domain(web)))
+    sources.sort(key=lambda s: not is_official(s.domain))  # sort стабильный: порядок Gemini сохраняется
+    return sources[:MAX_SOURCES]
 
 
 async def proof_with_gemini(
     session: aiohttp.ClientSession,
     text: str,
     model_name: str = DEFAULT_TEXT_MODEL
-) -> Tuple[bool, str, List[Tuple[str, str]]]:
+) -> Tuple[bool, str, List[Source]]:
     """
     Проверяет утверждение через Gemini с поиском Google.
     Возвращает (успех, текст ответа в Markdown или сообщение об ошибке, источники).
@@ -655,14 +703,27 @@ def md_to_tg_html(text: str) -> str:
     return s
 
 
-def format_sources(sources: List[Tuple[str, str]]) -> str:
+def format_sources(sources: List[Source]) -> str:
+    """Официальные источники отдельным списком, остальные — ниже с пометкой."""
     if not sources:
         return ""
-    lines = [
-        f'{i}. <a href="{html.escape(uri, quote=True)}">{html.escape(title)}</a>'
-        for i, (title, uri) in enumerate(sources, 1)
-    ]
-    return "\n\n<b>Источники:</b>\n" + "\n".join(lines)
+
+    def lines(items: List[Source]) -> str:
+        return "\n".join(
+            f'{i}. <a href="{html.escape(s.uri, quote=True)}">{html.escape(s.title)}</a>'
+            for i, s in enumerate(items, 1)
+        )
+
+    official = [s for s in sources if is_official(s.domain)]
+    other = [s for s in sources if not is_official(s.domain)]
+    out = ""
+    if official:
+        out += "\n\n<b>Официальные источники:</b>\n" + lines(official)
+    else:
+        out += "\n\n<i>Официальных источников не найдено.</i>"
+    if other:
+        out += "\n\n<b>Неофициальные источники:</b>\n" + lines(other)
+    return out
 
 
 def html_to_plain(text: str) -> str:
