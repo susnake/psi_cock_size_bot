@@ -551,7 +551,8 @@ def proof_cooldown_left(uid: int) -> int:
 # Поиск делает сам Gemini (инструмент google_search), отдельный Custom Search API
 # не нужен — он закрывается 1 января 2027.
 TEXT_GEN_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-DEFAULT_TEXT_MODEL = "gemini-2.5-flash"
+# gemini-2.5-flash отключается 1 декабря 2026. Модель можно сменить без пересборки: env PROOF_MODEL.
+DEFAULT_TEXT_MODEL = os.getenv("PROOF_MODEL", "gemini-3.8-flash")
 MAX_SOURCES = 5
 
 
